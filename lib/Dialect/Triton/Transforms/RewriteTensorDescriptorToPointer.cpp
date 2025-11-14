@@ -94,47 +94,52 @@ Value expandOffsets(OpBuilder &builder, Location loc,
 Value getExpandedOffsetWithRange(OpBuilder &builder, const Location &loc,
                                  ArrayRef<std::int64_t> blockShape,
                                  Value offset, unsigned dim) {
-  // Add range
-  auto indexI32RowType =
-      RankedTensorType::get({blockShape[dim]}, builder.getI32Type());
   auto indexRowType =
-      RankedTensorType::get({blockShape[dim]}, builder.getI64Type());
+      RankedTensorType::get({blockShape[dim]}, builder.getI32Type());
   Value splatOffset =
       triton::SplatOp::create(builder, loc, indexRowType, offset);
-  Value range = triton::MakeRangeOp::create(builder, loc, indexI32RowType, 0,
+  Value range = triton::MakeRangeOp::create(builder, loc, indexRowType, 0,
                                             blockShape[dim]);
-  Value i64Range = arith::ExtSIOp::create(builder, loc, indexRowType, range);
 
-  Value offsets = arith::AddIOp::create(builder, loc, splatOffset, i64Range);
+  Value offsets = arith::AddIOp::create(builder, loc, splatOffset, range);
   return expandOffsets(builder, loc, blockShape, offsets, dim);
 }
 
 Value generatePtrFromOffsetRanges(OpBuilder &builder, Location loc,
                                   ArrayRef<int64_t> blockShape,
                                   Descriptor &desc, ValueRange offsets) {
-  assert(blockShape.size() == desc.shape.size());
-  assert(blockShape.size() == offsets.size());
-  auto indexTensorType =
+  // Define tensor types for both i32 and i64
+  auto indexI32TensorType =
+      RankedTensorType::get(blockShape, builder.getI32Type());
+  auto indexI64TensorType =
       RankedTensorType::get(blockShape, builder.getI64Type());
   auto ptrType = cast<triton::PointerType>(desc.base.getType());
   auto ptrTensorType = RankedTensorType::get(blockShape, ptrType);
 
-  // Generate offsets per dimension
-  Value ptr = triton::SplatOp::create(builder, loc, ptrTensorType, desc.base);
+  // 1. Accumulate total offset in i32
+  Value totalOffset = arith::ConstantOp::create(
+      builder, loc,
+      SplatElementsAttr::get(indexI32TensorType, builder.getI32IntegerAttr(0)));
+
   for (unsigned i = 0; i < blockShape.size(); ++i) {
-    // We must splat strides into the expanded shape not a row for retaining
-    // the divisibility information given by strides
     Value splatStride = triton::SplatOp::create(
         builder, loc, offsets[i].getType(), desc.strides[i]);
-    Value offsetWithStride =
-        arith::MulIOp::create(builder, loc, offsets[i], splatStride);
+    Value offsetWithStride = arith::MulIOp::create(
+        builder, loc, offsets[i], splatStride); // Now i32 * i32
     Value broadcasted = triton::BroadcastOp::create(
-        builder, loc, indexTensorType, offsetWithStride);
-
-    // Add to the pointer
-    ptr =
-        triton::AddPtrOp::create(builder, loc, ptrTensorType, ptr, broadcasted);
+        builder, loc, indexI32TensorType, offsetWithStride);
+    totalOffset = arith::AddIOp::create(builder, loc, totalOffset,
+                                        broadcasted); // Accumulate in i32
   }
+
+  // 2. Sign-extend the final accumulated i32 offset to i64
+  Value totalOffsetI64 =
+      arith::ExtSIOp::create(builder, loc, indexI64TensorType, totalOffset);
+
+  // 3. Splat the base pointer and add the final i64 offset
+  Value ptr = triton::SplatOp::create(builder, loc, ptrTensorType, desc.base);
+  ptr = triton::AddPtrOp::create(builder, loc, ptrTensorType, ptr,
+                                 totalOffsetI64);
 
   return ptr;
 }
@@ -169,7 +174,7 @@ Value generateMaskFromOffsetRanges(OpBuilder &builder, const Location &loc,
 
     // Compare with lower bound
     Value lowerBound = mlir::arith::ConstantIntOp::create(
-        builder, loc, builder.getI64Type(), 0);
+        builder, loc, builder.getI32Type(), 0);
     Value splatLowerBound = triton::SplatOp::create(
         builder, loc, offsetWithRange.getType(), lowerBound);
     Value cmpLower =
@@ -258,15 +263,28 @@ struct RewriteMakeTensorDesc : OpConversionPattern<triton::MakeTensorDescOp> {
   matchAndRewrite(triton::MakeTensorDescOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     SmallVector<mlir::Value> ptrShapeStridesPaddingOption;
+
     llvm::append_values(ptrShapeStridesPaddingOption, adaptor.getBase());
-    llvm::append_range(ptrShapeStridesPaddingOption,
-                       castToI64(rewriter, adaptor.getShape()));
-    llvm::append_range(ptrShapeStridesPaddingOption, adaptor.getStrides());
+    llvm::append_range(ptrShapeStridesPaddingOption, adaptor.getShape());
+
+    // Explicitly handle stride types to ensure they are i32.
+    auto i32Type = rewriter.getI32Type();
+    for (Value stride : op.getStrides()) {
+      if (stride.getType() != i32Type) {
+        // If the stride is not i32 (e.g., i64), insert a truncate operation.
+        ptrShapeStridesPaddingOption.push_back(
+            rewriter.create<arith::TruncIOp>(op.getLoc(), i32Type, stride));
+      } else {
+        ptrShapeStridesPaddingOption.push_back(stride);
+      }
+    }
+
     auto paddingOption = mlir::arith::ConstantOp::create(
         rewriter, op.getLoc(), rewriter.getI1Type(),
         rewriter.getBoolAttr(adaptor.getPadding() ==
                              triton::PaddingOption::PAD_NAN));
     llvm::append_values(ptrShapeStridesPaddingOption, paddingOption);
+
     rewriter.replaceOpWithMultiple(op, {ptrShapeStridesPaddingOption});
     return mlir::success();
   }
@@ -282,7 +300,7 @@ struct RewriteLoadPattern : OpConversionPattern<triton::DescriptorLoadOp> {
     const auto blockShape = op.getDesc().getType().getBlockType().getShape();
     auto descTy = op.getDesc().getType();
     auto desc = unpackDescriptor(descTy, adaptor.getDesc());
-    auto offsets = castToI64(rewriter, op.getIndices());
+    auto offsets = op.getIndices();
     auto other = generateOther(rewriter, loc, descTy, desc.paddingOption);
     auto newLoad = rewriter.replaceOpWithNewOp<triton::LoadOp>(
         op, generatePtr(rewriter, loc, blockShape, desc, offsets),
@@ -304,7 +322,8 @@ struct RewriteStorePattern : OpConversionPattern<triton::DescriptorStoreOp> {
     auto descTy = op.getDesc().getType();
     const auto blockShape = descTy.getBlockType().getShape();
     auto desc = unpackDescriptor(descTy, adaptor.getDesc());
-    auto offsets = castToI64(rewriter, op.getIndices());
+    // auto offsets = castToI64(rewriter, op.getIndices());
+    auto offsets = op.getIndices();
 
     auto newStore = rewriter.replaceOpWithNewOp<triton::StoreOp>(
         op, generatePtr(rewriter, loc, blockShape, desc, offsets), op.getSrc(),
@@ -320,16 +339,12 @@ std::pair<Value, Value>
 generateGatherScatterPtrMask(OpBuilder &builder, Location loc,
                              ArrayRef<int64_t> blockShape, Descriptor &desc,
                              Value xOffsets, Value yOffset) {
+  // xOffsets is already a tensor, just expand it. Its element type is i32.
   Value xOffsetRange =
       expandOffsets(builder, loc, blockShape, xOffsets, /*dim=*/0);
-  yOffset = castToI64(builder, {yOffset})[0];
-  auto xOffsetI64Ty = RankedTensorType::get(
-      cast<RankedTensorType>(xOffsetRange.getType()).getShape(),
-      yOffset.getType());
-  xOffsetRange =
-      arith::ExtSIOp::create(builder, loc, xOffsetI64Ty, xOffsetRange);
   auto yOffsetRange =
       getExpandedOffsetWithRange(builder, loc, blockShape, yOffset, /*dim=*/1);
+
   auto ptr = generatePtrFromOffsetRanges(builder, loc, blockShape, desc,
                                          {xOffsetRange, yOffsetRange});
   auto mask = generateMaskFromOffsetRanges(builder, loc, blockShape, desc,
@@ -425,7 +440,7 @@ struct RewriteReducePattern : OpConversionPattern<triton::DescriptorReduceOp> {
     auto descTy = op.getDesc().getType();
     const auto blockShape = descTy.getBlockType().getShape();
     auto desc = unpackDescriptor(descTy, adaptor.getDesc());
-    auto offsets = castToI64(rewriter, op.getIndices());
+    auto offsets = op.getIndices();
     auto rmwOp = translateReduceKind(op.getKind(), descTy);
     if (!rmwOp) {
       std::string msgstring;
@@ -501,10 +516,35 @@ class TritonRewriteTensorDescriptorToPointerPass
       auto tensorType = t.getSignlessBlockType();
       out.push_back(triton::getPointerType(tensorType.getElementType()));
       out.insert(out.end(), 2 * tensorType.getRank(),
-                 mlir::IntegerType::get(t.getContext(), 64));
+                 mlir::IntegerType::get(t.getContext(), 32));
       out.push_back(mlir::IntegerType::get(t.getContext(), 1));
       return mlir::success();
     });
+
+    auto addIntCast = [&](OpBuilder &builder, Type resultType,
+                          ValueRange inputs, Location loc) -> Value {
+      if (inputs.size() != 1)
+        return nullptr;
+      auto input = inputs[0];
+      auto intInput = dyn_cast<IntegerType>(input.getType());
+      auto intResult = dyn_cast<IntegerType>(resultType);
+      if (!intInput || !intResult)
+        return nullptr;
+
+      // If the bitwidth is the same, no cast is needed.
+      if (intInput.getWidth() == intResult.getWidth())
+        return input;
+
+      // Truncate if converting from a wider to a narrower integer.
+      if (intInput.getWidth() > intResult.getWidth()) {
+        return builder.create<arith::TruncIOp>(loc, resultType, input);
+      }
+
+      // Extend if converting from a narrower to a wider integer.
+      return builder.create<arith::ExtSIOp>(loc, resultType, input);
+    };
+    converter.addSourceMaterialization(addIntCast);
+    converter.addTargetMaterialization(addIntCast);
 
     mlir::RewritePatternSet patterns(op->getContext());
 
